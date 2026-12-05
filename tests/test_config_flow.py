@@ -366,6 +366,7 @@ class TestHassio:
                 CONF_WEBHOOK_SECRET: "old-secret",
             },
             subentries=children,
+            update_listeners=(),
         )
         flow = CasaConfigFlow()
         flow.hass = MagicMock()
@@ -406,6 +407,84 @@ class TestHassio:
         assert entry.subentries is children
         assert entry.subentries[child.subentry_id] is child
         assert flow.abort_entries_match_calls == []
+
+    @staticmethod
+    def _rediscovery_info(secret: str):
+        from homeassistant.helpers.service_info.hassio import HassioServiceInfo
+
+        return HassioServiceInfo(
+            config={
+                "schema_version": 1,
+                "host": "casa.local",
+                "port": 18065,
+                "webhook_secret": secret,
+                "addon": "casa",
+            },
+            name="Casa Add-on",
+            slug="casa",
+            uuid="uuid-1",
+        )
+
+    def _loaded_rediscovery_flow(self, stored_secret: str):
+        # A loaded parent has its update listener registered. Home Assistant
+        # 2026.12 logs a report_usage warning whenever async_update_reload_and_abort
+        # runs on such an entry, so rediscovery must let the listener reload it.
+        entry = SimpleNamespace(
+            entry_id="entry-1",
+            data={
+                CONF_HOST: "casa.local",
+                CONF_PORT: 18065,
+                CONF_WEBHOOK_SECRET: stored_secret,
+            },
+            subentries={},
+            update_listeners=(MagicMock(),),
+        )
+        flow = CasaConfigFlow()
+        flow.hass = MagicMock()
+        flow.async_set_unique_id = AsyncMock(return_value=entry)
+        flow.async_update_reload_and_abort = MagicMock(
+            side_effect=AssertionError("the parent update listener reloads"),
+        )
+        update_and_abort = flow.async_update_and_abort
+        flow.async_update_and_abort = MagicMock(wraps=update_and_abort)
+        return flow, entry
+
+    @pytest.mark.asyncio
+    async def test_rediscovery_of_loaded_parent_with_new_data_uses_listener_reload(self):
+        flow, entry = self._loaded_rediscovery_flow("old-secret")
+
+        await flow.async_step_hassio(self._rediscovery_info("rotated-secret"))
+
+        flow.async_update_and_abort.assert_called_once_with(
+            entry,
+            data_updates={
+                CONF_HOST: "casa.local",
+                CONF_PORT: 18065,
+                CONF_WEBHOOK_SECRET: "rotated-secret",
+            },
+            reason="discovery_updated",
+        )
+        assert entry.data[CONF_WEBHOOK_SECRET] == "rotated-secret"
+        flow.hass.config_entries.async_schedule_reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rediscovery_of_loaded_parent_with_same_data_schedules_one_reload(self):
+        flow, entry = self._loaded_rediscovery_flow("same-secret")
+
+        await flow.async_step_hassio(self._rediscovery_info("same-secret"))
+
+        flow.async_update_and_abort.assert_called_once_with(
+            entry,
+            data_updates={
+                CONF_HOST: "casa.local",
+                CONF_PORT: 18065,
+                CONF_WEBHOOK_SECRET: "same-secret",
+            },
+            reason="discovery_updated",
+        )
+        flow.hass.config_entries.async_schedule_reload.assert_called_once_with(
+            "entry-1",
+        )
 
     @pytest.mark.asyncio
     async def test_confirmation_creates_parent_with_catalog_children(self):
