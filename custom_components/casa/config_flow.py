@@ -242,9 +242,9 @@ class CasaConfigFlow(ConfigFlow, domain=DOMAIN):
 
         existing = await self.async_set_unique_id(discovery_info.uuid)
         if existing is not None:
-            return self.async_update_reload_and_abort(
+            return self._async_update_reload_once_and_abort(
                 existing,
-                data_updates=data,
+                data,
                 reason="discovery_updated",
             )
 
@@ -338,31 +338,46 @@ class CasaConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.error("Casa reauth state=failed reason=unexpected")
                 errors["base"] = "unknown"
             else:
-                secret = user_input[CONF_WEBHOOK_SECRET]
-                updates = {CONF_WEBHOOK_SECRET: secret}
-                if not reauth_entry.update_listeners:
-                    return self.async_update_reload_and_abort(
-                        reauth_entry,
-                        data_updates=updates,
-                    )
-                unchanged = (
-                    reauth_entry.data.get(CONF_WEBHOOK_SECRET) == secret
-                )
-                result = self.async_update_and_abort(
+                return self._async_update_reload_once_and_abort(
                     reauth_entry,
-                    data_updates=updates,
+                    {CONF_WEBHOOK_SECRET: user_input[CONF_WEBHOOK_SECRET]},
                 )
-                if unchanged:
-                    self.hass.config_entries.async_schedule_reload(
-                        reauth_entry.entry_id,
-                    )
-                return result
 
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=REAUTH_SCHEMA,
             errors=errors,
         )
+
+    def _async_update_reload_once_and_abort(
+        self,
+        entry: ConfigEntry,
+        data_updates: Mapping[str, Any],
+        **abort_kwargs: Any,
+    ) -> ConfigFlowResult:
+        """Update the parent's data and reload it exactly once.
+
+        A loaded parent has an update listener that reloads it whenever its data
+        changes, so Home Assistant warns if async_update_reload_and_abort is used
+        on it (and a changed entry would reload twice). Let the listener reload a changed entry and schedule the
+        reload only when nothing changed. An entry without a listener (setup
+        failed or not loaded) takes Home Assistant's update-and-reload path.
+        """
+        if not entry.update_listeners:
+            return self.async_update_reload_and_abort(
+                entry,
+                data_updates=data_updates,
+                **abort_kwargs,
+            )
+        unchanged = {**entry.data, **data_updates} == dict(entry.data)
+        result = self.async_update_and_abort(
+            entry,
+            data_updates=data_updates,
+            **abort_kwargs,
+        )
+        if unchanged:
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return result
 
     @classmethod
     @callback
